@@ -86,6 +86,14 @@ class TestLizardSandbox(SandboxIntegrationTests):
         assert sandbox_backend.write(path, "after").error is None
         assert sandbox_backend.download_files([path])[0].content == b"after"
 
+    def test_timeout_is_a_result(self, sandbox_backend: SandboxBackendProtocol) -> None:
+        # Under 10 seconds the HTTP read times out; above, the API answers exit code -1.
+        for limit in (2, 12):
+            result = sandbox_backend.execute("sleep 60", timeout=limit)
+            assert result.exit_code == 124
+            assert f"timed out after {limit} seconds" in result.output
+        assert sandbox_backend.execute("echo alive").output == "alive\n"
+
     def test_deep_agent_executes_tool(self, sandbox_backend: SandboxBackendProtocol) -> None:
         class ToolModel(FakeMessagesListChatModel):
             def bind_tools(self, tools, **kwargs):
@@ -112,3 +120,16 @@ class TestLizardSandbox(SandboxIntegrationTests):
         outputs = [message for message in result["messages"] if isinstance(message, ToolMessage)]
         assert len(outputs) == 1
         assert "42" in outputs[0].content
+
+
+def test_grep_on_base_template() -> None:
+    with Sandbox.create(
+        "base", project_id=os.environ["LIZARD_PROJECT_ID"], timeout_ms=300_000, size="nano"
+    ) as native:
+        backend = LizardSandbox(native)
+        assert backend.write("/tmp/notes/a.txt", "needle\n").error is None
+        error = backend.grep("needle", "/tmp/notes").error
+        assert error is not None and "GNU grep" in error
+        assert backend.execute("apk add -q grep").exit_code == 0
+        found = backend.grep("needle", "/tmp/notes").matches
+        assert found is not None and [match["path"] for match in found] == ["/tmp/notes/a.txt"]

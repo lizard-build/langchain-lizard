@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langchain-lizard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lizard Sandboxes integration for LangChain Deep Agents"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [{name = "Lizard (lizard.build)"}]
-dependencies = ["deepagents>=0.7.24,<0.8", "lizard-sdk>=0.1.60,<0.2"]
+dependencies = ["deepagents>=0.7.24,<0.8", "httpx>=0.24", "lizard-sdk>=0.1.60,<2"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",

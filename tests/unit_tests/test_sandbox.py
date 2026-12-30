@@ -5,11 +5,13 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from lizard import Sandbox
 from lizard.errors import AuthenticationError, LizardError, NotFoundError
 
 from langchain_lizard import LizardSandbox
+from langchain_lizard import sandbox as module
 
 
 @pytest.fixture
@@ -45,6 +47,59 @@ def test_bad_timeout_never_reaches_sdk(native: Mock, timeout: int) -> None:
 def test_timeout_override(native: Mock) -> None:
     LizardSandbox(native, timeout=25).execute("sleep 1", timeout=3)
     native.process.exec_.assert_called_once_with("sleep 1", timeout_ms=3000)
+
+
+def test_read_timeout_is_a_result(native: Mock) -> None:
+    native.process.exec_.side_effect = httpx.ReadTimeout("The read operation timed out")
+    result = LizardSandbox(native).execute("sleep 9", timeout=3)
+    assert result.exit_code == 124
+    assert "timed out after 3 seconds" in result.output
+
+
+@pytest.mark.parametrize("elapsed,exit_code", [(3.1, 124), (2.8, 124), (0.5, -1)])
+def test_unknown_outcome_at_the_limit_is_a_timeout(
+    native: Mock, monkeypatch: pytest.MonkeyPatch, elapsed: float, exit_code: int
+) -> None:
+    native.process.exec_.return_value = SimpleNamespace(
+        stdout="", stderr="Exec outcome unknown", exit_code=-1, truncated=False
+    )
+    monkeypatch.setattr(module, "time", Mock(monotonic=Mock(side_effect=[0, elapsed])))
+    result = LizardSandbox(native).execute("sleep 9", timeout=3)
+    assert result.exit_code == exit_code
+    assert ("timed out after 3 seconds" in result.output) == (exit_code == 124)
+
+
+def test_connection_failure_still_raises(native: Mock) -> None:
+    native.process.exec_.side_effect = httpx.ConnectTimeout("no route")
+    with pytest.raises(httpx.ConnectTimeout):
+        LizardSandbox(native).execute("true")
+
+
+@pytest.mark.parametrize("has_gnu_grep", [True, False])
+async def test_grep_without_gnu_grep_is_an_error(native: Mock, has_gnu_grep: bool) -> None:
+    def execute(command: str, **kwargs: object) -> SimpleNamespace:
+        probe = command == "echo x | grep -qZ x"
+        exit_code = 2 if probe and not has_gnu_grep else 0
+        return SimpleNamespace(stdout="", stderr="", exit_code=exit_code, truncated=False)
+
+    native.process.exec_.side_effect = execute
+    backend = LizardSandbox(native)
+    for result in (backend.grep("needle", "/tmp"), await backend.agrep("needle", "/tmp")):
+        if has_gnu_grep:
+            assert result.error is None and result.matches == []
+        else:
+            assert result.error is not None and "apk add grep" in result.error
+    # Deep Agents searches in Python when the glob has a slash.
+    assert backend.grep("needle", "/tmp", glob="src/**/*.py").error is None
+
+
+def test_grep_with_matches_runs_one_command(native: Mock) -> None:
+    native.process.exec_.return_value = SimpleNamespace(
+        stdout="/tmp/a\x001:needle\n", stderr="", exit_code=0, truncated=False
+    )
+    result = LizardSandbox(native).grep("needle", "/tmp", max_count=5)
+    assert result.matches == [{"path": "/tmp/a", "line": 1, "text": "needle"}]
+    native.process.exec_.assert_called_once()
 
 
 def test_exact_bytes_and_order(native: Mock) -> None:
