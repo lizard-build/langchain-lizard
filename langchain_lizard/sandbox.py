@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from functools import partial
-from typing import TypeVar
+from typing import Any, TypeVar
 
-from deepagents.backends.protocol import ExecuteResponse, FileDownloadResponse, FileUploadResponse
+import httpx
+from deepagents.backends.protocol import (
+    ExecuteResponse,
+    FileDownloadResponse,
+    FileUploadResponse,
+    GrepResult,
+)
 from deepagents.backends.sandbox import BaseSandbox
 from lizard import Sandbox
 from lizard.errors import AuthenticationError, LizardError, NotFoundError
@@ -35,6 +42,17 @@ def _file_error(error: LizardError) -> str:
     if code in {"EINVAL", "INVALID_PATH"}:
         return "invalid_path"
     raise error
+
+
+def _timed_out(limit: int) -> ExecuteResponse:
+    return ExecuteResponse(
+        output=(
+            f"Error: Command timed out after {limit} seconds and was stopped; its output is lost. "
+            "Run it again with a longer timeout, or in the background with its output in a file."
+        ),
+        exit_code=124,
+        truncated=False,
+    )
 
 
 class LizardSandbox(BaseSandbox):
@@ -66,11 +84,22 @@ class LizardSandbox(BaseSandbox):
         return timeout * 1000
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        """Execute a shell command, preserving its exit code and truncation flag."""
-        result = self._sandbox.process.exec_(
-            command,
-            timeout_ms=self._timeout_ms(self._timeout if timeout is None else timeout),
-        )
+        """Execute a shell command, preserving its exit code and truncation flag.
+
+        A command that reaches its timeout returns exit code 124 and says so in the
+        output; it does not raise, so the agent can go on.
+        """
+        limit = self._timeout if timeout is None else timeout
+        timeout_ms = self._timeout_ms(limit)
+        started = time.monotonic()
+        try:
+            result = self._sandbox.process.exec_(command, timeout_ms=timeout_ms)
+        except httpx.ReadTimeout:
+            return _timed_out(limit)
+        # At the limit the platform stops the command and answers -1 without its output.
+        # The sandbox's clock can run a little fast, so its answer can come early.
+        if result.exit_code == -1 and time.monotonic() - started >= 0.9 * limit:
+            return _timed_out(limit)
         output = result.stdout
         if result.stderr:
             output += ("\n" if output and not output.endswith("\n") else "") + result.stderr
@@ -83,6 +112,34 @@ class LizardSandbox(BaseSandbox):
     async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """Execute without blocking the event loop."""
         return await asyncio.to_thread(self.execute, command, timeout=timeout)
+
+    def _check_grep(self, result: GrepResult, glob: str | None) -> GrepResult:
+        # Deep Agents runs `grep -Z` and hides its errors. BusyBox grep (the `base`
+        # template) has no -Z, so every search there looked like one without matches.
+        # A glob with a slash is searched in Python instead.
+        if result.error or result.matches or (glob and "/" in glob):
+            return result
+        if self.execute("echo x | grep -qZ x").exit_code == 0:
+            return result
+        return GrepResult(
+            error=(
+                "This sandbox has no GNU grep, so the search may have missed matches. Install it "
+                "with `apk add grep` and search again, or run `grep -rn` as a shell command."
+            )
+        )
+
+    def grep(
+        self, pattern: str, path: str | None = None, glob: str | None = None, **kwargs: Any
+    ) -> GrepResult:
+        """Search files for a literal string; needs GNU grep in the sandbox."""
+        return self._check_grep(super().grep(pattern, path, glob, **kwargs), glob)
+
+    async def agrep(
+        self, pattern: str, path: str | None = None, glob: str | None = None, **kwargs: Any
+    ) -> GrepResult:
+        """Search without blocking the event loop."""
+        result = await super().agrep(pattern, path, glob, **kwargs)
+        return await asyncio.to_thread(self._check_grep, result, glob)
 
     def _transfer(self, path: str, operation: Callable[[], _T]) -> tuple[_T | None, str | None]:
         if not _valid_path(path):

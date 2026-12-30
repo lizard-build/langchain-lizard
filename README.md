@@ -96,7 +96,9 @@ runs in your Python process.
 - `execute()` keeps the command's exit code. It joins stdout and stderr into the
   `ExecuteResponse.output` field; it does not preserve their interleaving.
 - Command timeouts use seconds: 1–600, with a 60-second default. Pass
-  `LizardSandbox(sandbox, timeout=120)` or `execute(command, timeout=120)`.
+  `LizardSandbox(sandbox, timeout=120)` or `execute(command, timeout=120)`. A
+  command that reaches its timeout is stopped and returns exit code 124 with a
+  message for the agent; its output is lost.
 - The SDK caps each output stream at 512 KiB. The adapter preserves its
   `truncated` flag. Write large output to a file and use `download_files()`.
 - File transfers accept absolute paths and preserve bytes and input order.
@@ -106,6 +108,9 @@ runs in your Python process.
   Python task does not stop a command that has already reached the sandbox.
 - BaseSandbox supplies read, write, edit, ls, glob and grep through Python 3.
   Use a template that includes Python 3; the example uses `interpreter`.
+- grep needs GNU grep. The `base` template has only BusyBox grep, so a search
+  without matches returns an error there until you run `apk add grep`.
+- Works with Lizard SDK 0.1.60 and later, including 1.x.
 - The examples set a five-minute sandbox lifetime. Commands do not extend it.
   Use the SDK to set a longer lifetime when needed.
 
